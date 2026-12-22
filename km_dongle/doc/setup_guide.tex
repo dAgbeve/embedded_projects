@@ -37,7 +37,7 @@
 \newcommand{\code}[1]{\texttt{\detokenize{#1}}}
 
 \title{nRF52840 Dongle Setup Guide\\[0.3em]
-  \large Bringing up the board for the open Bolt-style receiver}
+  \large Bringing up the board and running the open Bolt-style receiver}
 \author{}
 \date{22 December 2026}
 
@@ -47,9 +47,10 @@
 \noindent
 This guide takes a factory-fresh nRF52840 Dongle (PCA10059) from ``plugged
 in'' to ``running firmware we built ourselves'', and explains what each step
-does underneath. It targets Linux and nRF Connect SDK v3.4.3 (Zephyr 4.4.2).
-Section~\ref{sec:status} records which steps have been run on real hardware so
-far.
+does underneath. It then covers the receiver application: building it, pairing
+a keyboard and using it. It targets Linux and nRF Connect SDK v3.4.3
+(Zephyr 4.4.2). Section~\ref{sec:status} records which steps have been run on
+real hardware so far.
 
 \tableofcontents
 
@@ -58,7 +59,7 @@ far.
 
 The dongle has no on-board debug probe. Everything goes over its USB
 connector, through a bootloader that Nordic programs at the factory. The
-bring-up therefore has four parts:
+guide therefore has five parts:
 
 \begin{enumerate}
   \item Confirm the dongle is alive and find its serial port
@@ -69,6 +70,8 @@ bring-up therefore has four parts:
         (Sections~\ref{sec:build} and~\ref{sec:flash}).
   \item Prove the USB console works, because it is the only debug channel
         without an external probe (Section~\ref{sec:console}).
+  \item Build the receiver application, pair a keyboard with it and use it
+        (Section~\ref{sec:app}).
 \end{enumerate}
 
 \subsection{Repository layout}
@@ -83,7 +86,9 @@ Path & Contents \\
 \code{bin/}, \code{lib/}, \code{pyvenv.cfg} & Python virtual environment holding \code{west} \\
 \code{km_dongle/ncs/}   & nRF Connect SDK workspace (about 6\,GB, not tracked) \\
 \code{km_dongle/build-*/} & Build output (not tracked) \\
-\code{km_dongle/doc/}   & This guide \\
+\code{km_dongle/app/}   & The receiver application (Section~\ref{sec:app}) \\
+\code{km_dongle/scripts/} & \code{flash.sh}, which packages and flashes a build \\
+\code{km_dongle/doc/}   & This guide and a call graph of the application \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -368,6 +373,208 @@ python -m serial.tools.miniterm /dev/ttyACM0 115200
 Exit with \code{Ctrl+]}. Text printed with \code{printk} appears here.
 
 % ---------------------------------------------------------------------------
+\section{The receiver application}
+\label{sec:app}
+
+\code{km_dongle/app/} is the receiver itself. It connects to a Bluetooth LE
+keyboard and presents it to the PC as an ordinary USB keyboard. The PC needs
+no Bluetooth and no software, so the keyboard also works in the BIOS. It was
+developed against an HHKB Professional Hybrid Type-S.
+
+\subsection{What it is made of}
+
+\begin{center}
+\begin{tabular}{@{}l>{\raggedright\arraybackslash}p{0.66\linewidth}@{}}
+\toprule
+File & Role \\
+\midrule
+\code{prj.conf} & Configuration: which parts of the SDK are built in. \\
+\code{release.conf} & Extra configuration for the release build
+  (Section~\ref{sec:release}). \\
+\code{app.overlay} & Declares the two USB interfaces: keyboard and media keys. \\
+\code{src/main.c} & The Bluetooth side: scanning, connecting, pairing, plus the
+  button and LEDs. \\
+\code{src/media_keys.c} & Finds the keyboard's media keys and translates them. \\
+\code{src/usb_kbd.c} & The USB side: what the PC is told, and sending reports
+  to it. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+A keyboard sends a short \emph{report} over Bluetooth each time a key goes
+down or up. For ordinary keys the HHKB's report already has the 8-byte layout
+of a USB \emph{boot keyboard}, the fixed format a BIOS understands, so the
+dongle passes it to the PC unchanged. Media keys arrive in separate reports
+and leave on a second USB interface (Section~\ref{sec:media}).
+\code{doc/callgraph.pdf} shows how the functions call each other.
+
+\subsection{Building and flashing}
+
+From \code{km_dongle/ncs/}, with the virtual environment active:
+
+\begin{lstlisting}
+west build -b nrf52840dongle/nrf52840 -d ../build-app ../app
+\end{lstlisting}
+
+Add \code{-p} after changing \code{prj.conf}, \code{app.overlay} or
+\code{CMakeLists.txt}, so that the build directory is set up afresh. Then
+press RESET and run:
+
+\begin{lstlisting}
+../scripts/flash.sh ../build-app/app/zephyr/zephyr.hex
+\end{lstlisting}
+
+The script checks that the dongle is in the bootloader, then runs the two
+\code{nrfutil} commands from Section~\ref{sec:flash}. The application starts
+by itself afterwards and appears on the bus as:
+
+\begin{lstlisting}
+ID 2fe3:0007 NordicSemiconductor km_dongle keyboard receiver
+\end{lstlisting}
+
+A paired keyboard stays paired across flashing. The pairing is kept in the
+settings area at the top of the application region
+(Section~\ref{sec:layout}), which an update leaves alone.
+
+\subsection{Reading the log}
+
+The development build keeps the USB console from Section~\ref{sec:console}
+next to the keyboard:
+
+\begin{lstlisting}
+python -m serial.tools.miniterm --raw /dev/ttyACM0 115200
+\end{lstlisting}
+
+Start-up messages are printed before the terminal can attach. To watch a
+connection from its beginning, open the terminal first, then switch the
+keyboard off and on. Key presses are never logged.
+
+\subsection{Pairing a keyboard}
+\label{sec:pairing}
+
+The dongle remembers up to four keyboards and ignores all others. One of them
+is connected at a time: whichever is switched on first. To add a keyboard:
+
+\begin{enumerate}
+  \item On the PC, click into any text field, such as an empty editor window.
+  \item Hold SW1 for three seconds, until the blue LED blinks, then let go.
+        The dongle now accepts a new keyboard for 60 seconds. The keyboards it
+        already knows stay paired, but the connected one is dropped for the
+        duration.
+  \item Put the keyboard in pairing mode. On the HHKB that is \code{Fn+Q},
+        then \code{Fn+Control} and a number from 1 to 4 to choose a slot. Use
+        a slot that is not already paired with another computer nearby.
+  \item Six digits appear in the text field. Type the same digits on the new
+        keyboard and press Enter, within 30 seconds.
+  \item The blue LED stops blinking and the green LED stays on.
+\end{enumerate}
+
+The six digits are a \emph{passkey}. Typing them proves that the keyboard on
+the other end of the radio link is the one in your hands, and not some other
+device in range. The dongle has no display, so it shows the passkey by typing
+it through its own USB keyboard interface; the development build also prints
+it in the log. The digits only come out right if the PC's keyboard layout has
+digits on the unshifted number row.
+
+Outside the pairing window the dongle refuses every pairing attempt, and it
+never accepts a device that cannot take a passkey.
+
+\paragraph{When the list is full.} Pairing a fifth keyboard makes the dongle
+forget the one that has gone unused the longest. This matters for the HHKB,
+which presents itself under a new address each time a slot is put in pairing
+mode: pairing the same slot again leaves the old entry behind, and it is this
+rule that clears such leftovers out. The room is made as soon as the new
+keyboard connects, so a pairing attempt that then fails still costs the
+oldest entry.
+
+\paragraph{Starting over.} Keep SW1 held for ten seconds in all. The red LED
+lights for a second, every keyboard is forgotten, and the pairing window stays
+open for a fresh start.
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Signal or control & Meaning \\
+\midrule
+Green LED (LD1) on & A keyboard is connected \\
+Blue LED (LD2) blinking & The pairing window is open \\
+Red LED (LD2) on for 1\,s & All keyboards have been forgotten \\
+SW1 held for 3\,s & Open the pairing window to add a keyboard \\
+SW1 held for 10\,s & Forget all keyboards \\
+RESET & Restart into the bootloader (Section~\ref{sec:identify}) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+After an accidental press of RESET, unplug the dongle and plug it back in to
+return to the application.
+
+\subsection{Media keys}
+\label{sec:media}
+
+Volume, mute, eject and similar keys are not part of a keyboard report. Every
+keyboard packs them into extra reports in its own way and describes the
+packing in its \emph{report map}. After connecting, the dongle reads that map,
+works out which bit stands for which key, and from then on translates those
+reports into one fixed format on its second USB interface. The log confirms
+it with a line such as:
+
+\begin{lstlisting}
+Media keys: 17 found in the report map
+\end{lstlisting}
+
+The number depends on the keyboard. At most two media keys held at the same
+time reach the PC.
+
+\subsection{Release build}
+\label{sec:release}
+
+The release build leaves out the console and all logging, so the PC and the
+BIOS see two HID interfaces and nothing else.
+
+\begin{lstlisting}
+west build -p -b nrf52840dongle/nrf52840 -d ../build-release ../app \
+    -- -DEXTRA_CONF_FILE=release.conf
+../scripts/flash.sh ../build-release/app/zephyr/zephyr.hex
+\end{lstlisting}
+
+With this build no \code{/dev/ttyACM0} appears while the application runs, and
+the passkey can only be read from the text field. The bootloader still shows
+up as a serial port after RESET, which is what makes reflashing possible.
+
+\subsection{Sleep and wake-up}
+
+A key press wakes a sleeping PC. The key that wakes it is not typed. Linux
+decides per device whether it may do this:
+
+\begin{lstlisting}
+grep -l 2fe3 /sys/bus/usb/devices/*/idVendor
+cat /sys/bus/usb/devices/<port>/power/wakeup
+\end{lstlisting}
+
+The first command prints the dongle's directory, the second should print
+\code{enabled}. If the PC wakes again right after suspending, compare
+\code{power/wakeup_active_count} of the USB devices to see which one did it.
+On the development machine it was the receiver of a wireless mouse, not the
+dongle.
+
+\subsection{Known limits}
+
+\begin{itemize}
+  \item One keyboard is connected at a time. A second paired keyboard can
+        only connect once the first is switched off or out of range.
+  \item The lock LEDs (Caps Lock and so on) are not sent back to the keyboard.
+  \item Ordinary keys are expected in report~1, already in boot-keyboard
+        layout, as the HHKB sends them. Another keyboard may need a
+        translation step.
+  \item The USB IDs \code{2fe3:0007} are Zephyr's sample IDs. They are fine on
+        your own desk but must be replaced before the firmware is given to
+        anyone else.
+  \item RESET enters the bootloader at once. The application cannot add a hold
+        time, because the bootloader decides this before the application runs.
+\end{itemize}
+
+% ---------------------------------------------------------------------------
 \section{Troubleshooting}
 
 \begin{center}
@@ -395,14 +602,38 @@ CMake cannot find Zephyr or a toolchain &
 Flashing succeeds but nothing blinks &
   Check that \code{CONFIG_FLASH_LOAD_OFFSET} is \code{0x1000} and that the
   board name was \code{nrf52840dongle/nrf52840}, not the \code{bare} variant. \\
+\addlinespace
+\code{flash.sh} says the dongle is not in the bootloader &
+  The application is running. Press RESET, then run the script again. \\
+\addlinespace
+The log starts in the middle, without the start-up messages &
+  They were printed before the terminal attached. Switch the keyboard off and
+  on to see a fresh connection. \\
+\addlinespace
+The blue LED blinks but the keyboard is never found &
+  The keyboard is connected to another computer on that slot, or is not in
+  pairing mode. Choose a free slot. \\
+\addlinespace
+Pairing fails 30 seconds after the digits appear &
+  The passkey was not typed on the new keyboard in time. Hold SW1 again and
+  repeat. \\
+\addlinespace
+The passkey appears as symbols instead of digits &
+  The PC's layout needs Shift for digits. Switch layout for pairing, or read
+  the passkey from the log. \\
+\addlinespace
+The log says no media keys were found &
+  The keyboard describes them in a way \code{media_keys.c} does not read yet.
+  The log prints the report map; keep it for debugging. \\
 \bottomrule
 \end{tabular}
 \end{center}
 
 % ---------------------------------------------------------------------------
-\section{Next steps}
+\section{Reference}
 
-A receiver is two halves, and the SDK has a sample for each.
+A receiver is two halves. The application grew out of one SDK sample for
+each, and they remain the best further reading.
 
 \begin{itemize}
   \item USB side: \code{zephyr/samples/subsys/usb/hid-keyboard} makes the
@@ -442,7 +673,19 @@ Compiler, Python packages, \code{nrf5sdk-tools} installed & Done \\
 Blinky built, load offset \code{0x1000} confirmed & Done \\
 Blinky packaged and flashed, green LED blinking & Done \\
 Application enumerates as \code{2fe3:0004} & Done \\
-USB console read from \code{hello_world} & Not yet run \\
+USB console read (with the application, not \code{hello_world}) & Done \\
+\midrule
+Application pairs with the HHKB using a passkey & Done \\
+Typing through the dongle on the PC & Done \\
+Keyboard reconnects by itself, also after reflashing & Done \\
+Keyboard works in the BIOS (development build) & Done \\
+Media keys & Done \\
+Pairing window, passkey typed into a text field & Done \\
+Key press wakes the PC from sleep & Done \\
+Several paired keyboards, 10\,s hold to forget all & Not yet run \\
+Release build on hardware & Not yet run \\
+Time from power-on to first key & Not measured \\
+Keyboard's own idle power-off, then reconnect & Not yet observed \\
 \bottomrule
 \end{tabular}
 \end{center}

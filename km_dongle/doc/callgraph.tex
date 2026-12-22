@@ -92,6 +92,9 @@
 \node[fn] (pairing_complete) at (\E, -22.5) {pairing\_complete};
 \node[fn] (pairing_failed)   at (\E, -23.6) {pairing\_failed};
 \node[fn] (pairing_cancel)   at (\E, -24.7) {pairing\_cancel};
+\node[fn] (bond_deleted)     at (\E, -25.8) {bond\_deleted};
+\node[fn] (forget_all)       at (\H, -25.8) {forget\_all};
+\node[fn] (forget_led_off)   at (\HH, -25.8) {forget\_led\_off};
 \node[fn] (type_passkey_work_fn)    at (\H, -21.4) {type\_passkey\_work\_fn};
 \node[fn] (reject_work_fn)          at (\H, -22.5) {reject\_work\_fn};
 \node[fn] (pairing_window_close)    at (\H, -23.6) {pairing\_window\_close};
@@ -100,9 +103,10 @@
 \node[fn] (blink_timer_fn)          at (\HH, -24.7) {blink\_timer\_fn};
 
 % ---- main.c: button -----------------------------------------------------
-\node[fn] (button_changed)    at (\E, -27.2) {button\_changed};
-\node[fn] (pair_hold_work_fn) at (\H, -27.2) {pair\_hold\_work\_fn};
-\node[fn] (button_init)       at (\E, -28.3) {button\_init};
+\node[fn] (button_changed)      at (\E, -28.3) {button\_changed};
+\node[fn] (pair_hold_work_fn)   at (\H, -28.3) {pair\_hold\_work\_fn};
+\node[fn] (forget_hold_work_fn) at (\HH, -28.3) {forget\_hold\_work\_fn};
+\node[fn] (button_init)         at (\E, -29.4) {button\_init};
 
 % ---- media_keys.c -------------------------------------------------------
 \node[fn] (send_state)        at (\M, -13.4) {send\_state};
@@ -136,8 +140,8 @@
 \node[ext] (x_report) at (\T, -11.8)  {HID client\\the keyboard sent a report};
 \node[ext] (x_hogp)   at (\T, -13.75) {HID client\\set-up finished or failed};
 \node[ext] (x_disc)   at (\T, -16.8)  {Service discovery\\result of the search that\\security\_changed starts};
-\node[ext] (x_pair)   at (\T, -22.5)  {Bluetooth stack\\pairing events};
-\node[ext] (x_button) at (\T, -27.2)  {GPIO interrupt\\SW1 pressed or released};
+\node[ext] (x_pair)   at (\T, -23.05) {Bluetooth stack\\pairing events};
+\node[ext] (x_button) at (\T, -28.3)  {GPIO interrupt\\SW1 pressed or released};
 \node[ext] (x_pc_in)  at (\X, -16.3)  {The PC\\collects key reports,\\or is asked to wake up};
 \node[ext] (x_pc_req) at (\X, -23.35) {The PC\\USB requests to the\\two interfaces};
 
@@ -151,9 +155,9 @@
   \node[group=mainline, fill=mainfill,
         fit=(release_all_keys)(discovery_error)(forward_keys)] (g_hid) {};
   \node[group=mainline, fill=mainfill,
-        fit=(pairing_accept)(pairing_cancel)(type_passkey_work_fn)(pairing_timeout_work_fn)(blink_timer_fn)] (g_pair) {};
+        fit=(pairing_accept)(bond_deleted)(type_passkey_work_fn)(pairing_timeout_work_fn)(forget_led_off)] (g_pair) {};
   \node[group=mainline, fill=mainfill,
-        fit=(button_changed)(button_init)(pair_hold_work_fn)] (g_button) {};
+        fit=(button_changed)(button_init)(forget_hold_work_fn)] (g_button) {};
   \node[group=medline, fill=medfill,
         fit=(send_state)(add_key)] (g_media) {};
   \node[group=usbline, fill=usbfill,
@@ -187,6 +191,7 @@
 \draw[cb] (x_pair.east) -- (pairing_complete.west);
 \draw[cb] (x_pair.east) -- (pairing_failed.west);
 \draw[cb] (x_pair.east) -- (pairing_cancel.west);
+\draw[cb] (x_pair.east) -- (bond_deleted.west);
 \draw[cb] (x_button.east) -- (button_changed.west);
 \draw[cb] (x_pc_req.west) -- (kbd_iface_ready.east);
 \draw[cb] (x_pc_req.west) -- (kbd_set_protocol.east);
@@ -203,7 +208,7 @@
 \draw[call] (main.east) -- (usb_kbd_init.west);
 \draw[call] (\BUS, 0) |- (scan_init.east);
 \draw[call] (\BUS, -2.6) |- (scan_start.east);
-\draw[call] (\BUS, -3.7) -- (\BUS, -29.8) -| (button_init.south);
+\draw[call] (\BUS, -3.7) -- (\BUS, -30.9) -| (button_init.south);
 \fill[ink] (\BUS, 0) circle (2pt) (\BUS, -2.6) circle (2pt) (\BUS, -3.7) circle (2pt);
 
 \draw[call] (scan_filter_match.east) -- (try_connect.west);
@@ -238,7 +243,9 @@
 
 \draw[call] (pairing_complete.east) -- (pairing_window_close.west);
 \draw[call] (pairing_timeout_work_fn.west) -- (pairing_window_close.east);
-\draw[call] (pair_hold_work_fn.north) -- (pairing_window_open.south);
+\draw[call] ($(pair_hold_work_fn.north)+(-1.2,0)$) -- ++(0,0.55) -| ($(forget_all.west)+(-0.45,0)$)
+            |- (pairing_window_open.west);
+\draw[call] (forget_hold_work_fn.north) -- ++(0,0.55) -| ($(forget_all.south)+(0.6,0)$);
 
 \draw[call] (usb_kbd_send.east) -- ++(0.35,0) |- ($(queue_report.east)+(0,0.12)$);
 \draw[call] (usb_kbd_send_media) -- (queue_report);
@@ -250,6 +257,9 @@
 \draw[defer] (hogp_ready.east) -- node[dlbl] {work queue} (hid_ready_work_fn.west);
 \draw[defer] (hid_ready_work_fn.south) -- node[dlbl, right=1pt, fill=none] {100 ms later} (report_map_work_fn.north);
 \draw[defer] (button_changed.east) -- node[dlbl] {held 3 s} (pair_hold_work_fn.west);
+\draw[defer] ($(button_changed.east)+(0,-0.2)$) -- ++(0.4,0) -- ++(0,-0.55)
+     -| node[dlbl, pos=0.25] {held 10 s} (forget_hold_work_fn.south);
+\draw[defer] (forget_all.east) -- node[dlbl] {after 1 s} (forget_led_off.west);
 \draw[defer] (passkey_display.east) -- node[dlbl] {work queue} (type_passkey_work_fn.west);
 \draw[defer] (pairing_complete.east) -- node[dlbl] {no passkey} (reject_work_fn.west);
 \draw[defer] (pairing_window_open.east) -- node[dlbl, pos=0.45] {after 60 s} (pairing_timeout_work_fn.south west);
@@ -267,7 +277,7 @@
      -- node[lbl, pos=0.5, above=1pt, sloped, fill=none] {counts bonds with} (count_bond.west);
 
 % ---- Legend -------------------------------------------------------------
-\begin{scope}[shift={(24.6, -23.6)}]
+\begin{scope}[shift={(24.6, -24.2)}]
   \node[font=\sffamily\small\bfseries, text=ink, anchor=west] at (0, 0.9) {Legend};
   \draw[call]  (0, 0)    -- (1.6, 0);
   \node[font=\sffamily\footnotesize, text=ink, anchor=west] at (1.9, 0)

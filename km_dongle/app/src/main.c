@@ -22,9 +22,13 @@ LOG_MODULE_REGISTER(km_dongle, LOG_LEVEL_INF);
 static const struct gpio_dt_spec led_link = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
 /* Blue LD2: blinks while a new keyboard may be paired. */
 static const struct gpio_dt_spec led_pair = GPIO_DT_SPEC_GET(DT_ALIAS(led3), gpios);
+/* Red LD2: lights for a moment when all keyboards have been forgotten. */
+static const struct gpio_dt_spec led_forget = GPIO_DT_SPEC_GET(DT_ALIAS(led1), gpios);
 static const struct gpio_dt_spec button = GPIO_DT_SPEC_GET(DT_ALIAS(sw0), gpios);
 
-/* The one keyboard we are connecting or connected to, or NULL. */
+/* Several keyboards can be remembered, but only one is connected at a time:
+ * this is the one we are connecting or connected to, or NULL.
+ */
 static struct bt_conn *kbd_conn;
 
 /* True while a new keyboard may be paired. See "Pairing" below. */
@@ -89,8 +93,10 @@ static void scan_filter_match(struct bt_scan_device_info *info,
 		return;
 	}
 
-	/* Strangers are only welcome while the pairing window is open. */
-	if (!bonded && !pairing_window) {
+	/* Strangers are only welcome while the pairing window is open, and
+	 * while it is open the keyboards we already know have to wait.
+	 */
+	if (bonded == pairing_window) {
 		return;
 	}
 
@@ -103,7 +109,8 @@ static void scan_filter_match(struct bt_scan_device_info *info,
 static void scan_filter_no_match(struct bt_scan_device_info *info,
 				 bool connectable)
 {
-	if (info->recv_info->adv_type == BT_GAP_ADV_TYPE_ADV_DIRECT_IND &&
+	if (!pairing_window &&
+	    info->recv_info->adv_type == BT_GAP_ADV_TYPE_ADV_DIRECT_IND &&
 	    bt_le_bond_exists(BT_ID_DEFAULT, info->recv_info->addr)) {
 		LOG_INF("Bonded keyboard is calling us");
 		try_connect(info);
@@ -461,7 +468,10 @@ BT_CONN_CB_DEFINE(conn_callbacks) = {
 
 /* A new keyboard is accepted only during the pairing window, which opens when
  * SW1 is held and closes after a minute or once a keyboard has paired. The
- * rest of the time the dongle talks to its bonded keyboard and nothing else.
+ * rest of the time the dongle talks to its bonded keyboards and nothing else.
+ *
+ * Up to CONFIG_BT_MAX_PAIRED keyboards are remembered. Pairing one more makes
+ * the Bluetooth stack forget the one that has gone unused the longest.
  */
 #define PAIRING_WINDOW K_SECONDS(60)
 
@@ -496,25 +506,44 @@ static void pairing_timeout_work_fn(struct k_work *work)
 
 static K_WORK_DELAYABLE_DEFINE(pairing_timeout_work, pairing_timeout_work_fn);
 
-/* Forget the current keyboard and accept a new one for a minute. */
+/* Accept one more keyboard for a minute. The keyboards already paired stay
+ * paired, but the connected one is dropped to free the radio for the new one.
+ */
 static void pairing_window_open(void)
 {
-	int err = bt_unpair(BT_ID_DEFAULT, BT_ADDR_LE_ANY);
-
-	if (err) {
-		LOG_ERR("Could not erase the bond (%d)", err);
-		return;
-	}
+	pairing_window = true;
+	k_timer_start(&blink_timer, K_NO_WAIT, K_MSEC(250));
+	k_work_reschedule(&pairing_timeout_work, PAIRING_WINDOW);
 
 	if (kbd_conn) {
 		bt_conn_disconnect(kbd_conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
 	}
 
-	pairing_window = true;
-	k_timer_start(&blink_timer, K_NO_WAIT, K_MSEC(250));
+	LOG_WRN("Pairing window open for 60 s");
+}
+
+static void forget_led_off(struct k_timer *timer)
+{
+	gpio_pin_set_dt(&led_forget, 0);
+}
+
+static K_TIMER_DEFINE(forget_led_timer, forget_led_off, NULL);
+
+/* Forget every keyboard. The pairing window stays open for a fresh start. */
+static void forget_all(void)
+{
+	int err = bt_unpair(BT_ID_DEFAULT, BT_ADDR_LE_ANY);
+
+	if (err) {
+		LOG_ERR("Could not erase the bonds (%d)", err);
+		return;
+	}
+
+	gpio_pin_set_dt(&led_forget, 1);
+	k_timer_start(&forget_led_timer, K_SECONDS(1), K_NO_WAIT);
 	k_work_reschedule(&pairing_timeout_work, PAIRING_WINDOW);
 
-	LOG_WRN("Old keyboard forgotten. Pairing window open for 60 s");
+	LOG_WRN("All keyboards forgotten");
 }
 
 /* The dongle has no display, so it shows the passkey by typing it on the PC
@@ -587,13 +616,13 @@ static void pairing_cancel(struct bt_conn *conn)
 	LOG_WRN("Pairing cancelled");
 }
 
-/* A device that paired without a passkey could be anyone nearby. */
+/* A device that paired without a passkey could be anyone nearby. Forget it
+ * again, and only it; forgetting a connected device also disconnects it.
+ */
 static void reject_work_fn(struct k_work *work)
 {
-	bt_unpair(BT_ID_DEFAULT, BT_ADDR_LE_ANY);
-
 	if (kbd_conn) {
-		bt_conn_disconnect(kbd_conn, BT_HCI_ERR_AUTH_FAIL);
+		bt_unpair(BT_ID_DEFAULT, bt_conn_get_dst(kbd_conn));
 	}
 }
 
@@ -630,22 +659,43 @@ static struct bt_conn_auth_cb auth_callbacks = {
 	.cancel = pairing_cancel,
 };
 
+/* Called for each keyboard that is forgotten, whoever decided it: the
+ * button, or the stack making room for a new keyboard.
+ */
+static void bond_deleted(uint8_t id, const bt_addr_le_t *peer)
+{
+	char text[BT_ADDR_LE_STR_LEN];
+
+	bt_addr_le_to_str(peer, text, sizeof(text));
+	LOG_INF("Forgot keyboard %s", text);
+}
+
 static struct bt_conn_auth_info_cb auth_info_callbacks = {
 	.pairing_complete = pairing_complete,
 	.pairing_failed = pairing_failed,
+	.bond_deleted = bond_deleted,
 };
 
 /* ---- Button ----------------------------------------------------------- */
 
-/* Holding SW1 for three seconds opens the pairing window. */
-#define PAIR_HOLD K_SECONDS(3)
+/* Holding SW1 for three seconds opens the pairing window, to add a keyboard.
+ * Holding it on, for ten seconds in all, forgets every keyboard.
+ */
+#define PAIR_HOLD   K_SECONDS(3)
+#define FORGET_HOLD K_SECONDS(10)
 
 static void pair_hold_work_fn(struct k_work *work)
 {
 	pairing_window_open();
 }
 
+static void forget_hold_work_fn(struct k_work *work)
+{
+	forget_all();
+}
+
 static K_WORK_DELAYABLE_DEFINE(pair_hold_work, pair_hold_work_fn);
+static K_WORK_DELAYABLE_DEFINE(forget_hold_work, forget_hold_work_fn);
 static struct gpio_callback button_cb;
 
 /* Runs in interrupt context, where Bluetooth calls are not allowed, so it
@@ -656,8 +706,10 @@ static void button_changed(const struct device *port, struct gpio_callback *cb,
 {
 	if (gpio_pin_get_dt(&button) > 0) {
 		k_work_schedule(&pair_hold_work, PAIR_HOLD);
+		k_work_schedule(&forget_hold_work, FORGET_HOLD);
 	} else {
 		k_work_cancel_delayable(&pair_hold_work);
+		k_work_cancel_delayable(&forget_hold_work);
 	}
 }
 
@@ -694,13 +746,15 @@ int main(void)
 	int bonds = 0;
 	int err;
 
-	if (!gpio_is_ready_dt(&led_link) || !gpio_is_ready_dt(&led_pair)) {
+	if (!gpio_is_ready_dt(&led_link) || !gpio_is_ready_dt(&led_pair) ||
+	    !gpio_is_ready_dt(&led_forget)) {
 		LOG_ERR("LEDs are not ready");
 		return 0;
 	}
 
 	gpio_pin_configure_dt(&led_link, GPIO_OUTPUT_INACTIVE);
 	gpio_pin_configure_dt(&led_pair, GPIO_OUTPUT_INACTIVE);
+	gpio_pin_configure_dt(&led_forget, GPIO_OUTPUT_INACTIVE);
 
 	/* USB first: the log console travels over it. */
 	err = usb_kbd_init();
@@ -726,6 +780,8 @@ int main(void)
 	bt_foreach_bond(BT_ID_DEFAULT, count_bond, &bonds);
 	if (bonds == 0) {
 		LOG_INF("No keyboard paired. Hold SW1 for 3 s to pair one.");
+	} else {
+		LOG_INF("Keyboards paired: %d of %d", bonds, CONFIG_BT_MAX_PAIRED);
 	}
 
 	err = button_init();
