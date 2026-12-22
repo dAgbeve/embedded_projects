@@ -5,5 +5,6 @@ project(km_dongle)
 
 target_sources(app PRIVATE
   src/main.c
+  src/media_keys.c
   src/usb_kbd.c
 )

@@ -1,6 +1,9 @@
 /*
- * The USB keyboard interface the dongle presents to the PC.
- * "keyboard" marks it as a boot-protocol keyboard, the kind a BIOS understands.
+ * The two USB interfaces the dongle presents to the PC.
+ *
+ * hid_dev_0: the keys. "keyboard" marks it as a boot-protocol keyboard, the
+ *            kind a BIOS understands.
+ * hid_dev_1: the media keys (volume, mute, eject, ...). A BIOS ignores it.
  */
 / {
 	hid_dev_0: hid_dev_0 {
@@ -8,6 +11,13 @@
 		label = "km_dongle keyboard";
 		protocol-code = "keyboard";
 		in-report-size = <8>;
+		in-polling-period-us = <1000>;
+	};
+
+	hid_dev_1: hid_dev_1 {
+		compatible = "zephyr,hid-device";
+		label = "km_dongle media keys";
+		in-report-size = <4>;
 		in-polling-period-us = <1000>;
 	};
 };

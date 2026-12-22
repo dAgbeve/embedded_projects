@@ -1,0 +1,287 @@
+% Call graph of km_dongle/app (src/main.c, src/media_keys.c, src/usb_kbd.c).
+% Build with:  latexmk -pdf callgraph.tex
+%
+% Drawn by hand from the source, because most functions are callbacks that
+% the SDK invokes. Update it when functions are added or removed.
+\documentclass[tikz,border=8mm]{standalone}
+
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usetikzlibrary{arrows.meta, backgrounds, calc, fit}
+
+\definecolor{ink}{HTML}{1F2933}
+\definecolor{muted}{HTML}{667085}
+\definecolor{mainfill}{HTML}{EEF3FA}
+\definecolor{mainline}{HTML}{8FA6C6}
+\definecolor{usbfill}{HTML}{FBF1E3}
+\definecolor{usbline}{HTML}{CDA56B}
+\definecolor{medfill}{HTML}{EAF5EE}
+\definecolor{medline}{HTML}{86B598}
+\definecolor{extfill}{HTML}{ECEEF1}
+\definecolor{deferred}{HTML}{1D5FBF}
+
+\begin{document}
+\begin{tikzpicture}[
+  >={Stealth[length=2.4mm,width=1.8mm]},
+  fn/.style={draw=ink, fill=white, line width=0.5pt, rounded corners=1.5pt,
+             minimum width=4.2cm, minimum height=0.72cm,
+             font=\ttfamily\small, text=ink},
+  ext/.style={draw=muted, fill=extfill, line width=0.5pt, rounded corners=7pt,
+              minimum width=4.6cm, minimum height=1.0cm, align=center,
+              font=\sffamily\footnotesize, text=ink},
+  call/.style={->, draw=ink, line width=0.7pt},
+  cb/.style={->, draw=muted, line width=0.6pt},
+  defer/.style={->, draw=deferred, line width=0.8pt, dashed},
+  lbl/.style={font=\sffamily\scriptsize, text=muted, fill=mainfill,
+              inner sep=1.5pt},
+  dlbl/.style={font=\sffamily\scriptsize, text=deferred, fill=mainfill,
+               inner sep=1.5pt},
+  group/.style={draw=#1, line width=0.6pt, rounded corners=4pt,
+                inner xsep=5mm, inner ysep=5mm},
+  title/.style={font=\sffamily\small\bfseries, text=ink, anchor=south west},
+]
+
+% ---- Column positions ---------------------------------------------------
+\def\T{0}        % who calls: SDK and hardware
+\def\E{5.9}      % functions the SDK calls
+\def\H{12.4}     % helpers
+\def\HH{18.9}    % second helper column
+\def\M{28.4}     % media_keys.c
+\def\U{35.8}     % usb_kbd.c
+\def\X{42.7}     % the PC
+
+% Vertical lanes between main.c and the other two files.
+\def\BUS{22.3}   % main's start-up calls
+\def\ALT{23.2}   % the passkey being typed
+\def\RST{24.1}   % disconnected -> media_keys_reset
+\def\REP{25.0}   % report_received -> media_keys_report
+
+% ---- main.c: start-up ---------------------------------------------------
+\node[fn] (main)       at (\E, 0)   {main};
+\node[fn] (count_bond) at (\H, 1.1) {count\_bond};
+
+% ---- main.c: scanning ---------------------------------------------------
+\node[fn] (scan_filter_match)    at (\E, -2.6) {scan\_filter\_match};
+\node[fn] (scan_filter_no_match) at (\E, -3.7) {scan\_filter\_no\_match};
+\node[fn] (try_connect)          at (\H, -3.15) {try\_connect};
+\node[fn] (scan_init)            at (\HH, -2.6) {scan\_init};
+\node[fn] (scan_start)           at (\HH, -3.7) {scan\_start};
+
+% ---- main.c: connection -------------------------------------------------
+\node[fn] (connected)        at (\E, -6.1) {connected};
+\node[fn] (disconnected)     at (\E, -7.2) {disconnected};
+\node[fn] (security_changed) at (\E, -8.3) {security\_changed};
+
+% ---- main.c: HID over Bluetooth -----------------------------------------
+\node[fn] (release_all_keys)    at (\H, -10.7) {release\_all\_keys};
+\node[fn] (report_received)     at (\E, -11.8) {report\_received};
+\node[fn] (forward_keys)        at (\HH, -11.25) {forward\_keys};
+\node[fn] (hogp_ready)          at (\E, -13.2) {hogp\_ready};
+\node[fn] (hid_ready_work_fn)   at (\H, -13.2) {hid\_ready\_work\_fn};
+\node[fn] (hogp_prep_error)     at (\E, -14.3) {hogp\_prep\_error};
+\node[fn] (report_map_work_fn)  at (\H, -14.6) {report\_map\_work\_fn};
+\node[fn] (report_map_piece)    at (\H, -16.0) {report\_map\_piece};
+\node[fn] (report_map_done)     at (\HH, -16.0) {report\_map\_done};
+\node[fn] (discovery_completed) at (\E, -15.7) {discovery\_completed};
+\node[fn] (discovery_not_found) at (\E, -16.8) {discovery\_not\_found};
+\node[fn] (discovery_error)     at (\E, -17.9) {discovery\_error};
+
+% ---- main.c: pairing ----------------------------------------------------
+\node[fn] (pairing_accept)   at (\E, -20.3) {pairing\_accept};
+\node[fn] (passkey_display)  at (\E, -21.4) {passkey\_display};
+\node[fn] (pairing_complete) at (\E, -22.5) {pairing\_complete};
+\node[fn] (pairing_failed)   at (\E, -23.6) {pairing\_failed};
+\node[fn] (pairing_cancel)   at (\E, -24.7) {pairing\_cancel};
+\node[fn] (type_passkey_work_fn)    at (\H, -21.4) {type\_passkey\_work\_fn};
+\node[fn] (reject_work_fn)          at (\H, -22.5) {reject\_work\_fn};
+\node[fn] (pairing_window_close)    at (\H, -23.6) {pairing\_window\_close};
+\node[fn] (pairing_window_open)     at (\H, -24.7) {pairing\_window\_open};
+\node[fn] (pairing_timeout_work_fn) at (\HH, -23.6) {pairing\_timeout\_work\_fn};
+\node[fn] (blink_timer_fn)          at (\HH, -24.7) {blink\_timer\_fn};
+
+% ---- main.c: button -----------------------------------------------------
+\node[fn] (button_changed)    at (\E, -27.2) {button\_changed};
+\node[fn] (pair_hold_work_fn) at (\H, -27.2) {pair\_hold\_work\_fn};
+\node[fn] (button_init)       at (\E, -28.3) {button\_init};
+
+% ---- media_keys.c -------------------------------------------------------
+\node[fn] (send_state)        at (\M, -13.4) {send\_state};
+\node[fn] (media_keys_report) at (\M, -14.5) {media\_keys\_report};
+\node[fn] (media_keys_reset)  at (\M, -15.6) {media\_keys\_reset};
+\node[fn] (media_keys_learn)  at (\M, -17.4) {media\_keys\_learn};
+\node[fn] (fill_of)           at (\M, -18.5) {fill\_of};
+\node[fn] (add_key)           at (\M, -19.6) {add\_key};
+
+% ---- usb_kbd.c ----------------------------------------------------------
+\node[fn] (usb_kbd_init)       at (\U, 0) {usb\_kbd\_init};
+\node[fn] (usb_kbd_send)       at (\U, -11.25) {usb\_kbd\_send};
+\node[fn] (usb_kbd_send_media) at (\U, -13.4) {usb\_kbd\_send\_media};
+\node[fn] (queue_report)       at (\U, -14.5) {queue\_report};
+\node[fn] (tx_thread_fn)       at (\U, -16.3) {tx\_thread\_fn};
+\node[fn] (report_has_keys)    at (\U, -17.4) {report\_has\_keys};
+\node[fn] (kbd_iface_ready)    at (\U, -18.8) {kbd\_iface\_ready};
+\node[fn] (kbd_set_protocol)   at (\U, -19.9) {kbd\_set\_protocol};
+\node[fn] (kbd_set_idle)       at (\U, -21.0) {kbd\_set\_idle};
+\node[fn] (kbd_get_idle)       at (\U, -22.1) {kbd\_get\_idle};
+\node[fn] (kbd_get_report)     at (\U, -23.2) {kbd\_get\_report};
+\node[fn] (kbd_output_report)  at (\U, -24.3) {kbd\_output\_report};
+\node[fn] (kbd_set_report)     at (\U, -25.4) {kbd\_set\_report};
+\node[fn] (media_iface_ready)  at (\U, -26.8) {media\_iface\_ready};
+\node[fn] (media_get_report)   at (\U, -27.9) {media\_get\_report};
+
+% ---- Who calls in: SDK, kernel, hardware --------------------------------
+\node[ext] (x_boot)   at (\T, 0)      {Kernel\\at boot};
+\node[ext] (x_scan)   at (\T, -3.15)  {Scan module\\an advertisement was heard};
+\node[ext] (x_conn)   at (\T, -7.2)   {Bluetooth stack\\connection events};
+\node[ext] (x_report) at (\T, -11.8)  {HID client\\the keyboard sent a report};
+\node[ext] (x_hogp)   at (\T, -13.75) {HID client\\set-up finished or failed};
+\node[ext] (x_disc)   at (\T, -16.8)  {Service discovery\\result of the search that\\security\_changed starts};
+\node[ext] (x_pair)   at (\T, -22.5)  {Bluetooth stack\\pairing events};
+\node[ext] (x_button) at (\T, -27.2)  {GPIO interrupt\\SW1 pressed or released};
+\node[ext] (x_pc_in)  at (\X, -16.3)  {The PC\\collects key reports,\\or is asked to wake up};
+\node[ext] (x_pc_req) at (\X, -23.35) {The PC\\USB requests to the\\two interfaces};
+
+% ---- Group boxes --------------------------------------------------------
+\begin{scope}[on background layer]
+  \node[group=mainline, fill=mainfill, fit=(main)(count_bond)] (g_start) {};
+  \node[group=mainline, fill=mainfill,
+        fit=(scan_filter_match)(scan_filter_no_match)(scan_start)(scan_init)] (g_scan) {};
+  \node[group=mainline, fill=mainfill,
+        fit=(connected)(security_changed)] (g_conn) {};
+  \node[group=mainline, fill=mainfill,
+        fit=(release_all_keys)(discovery_error)(forward_keys)] (g_hid) {};
+  \node[group=mainline, fill=mainfill,
+        fit=(pairing_accept)(pairing_cancel)(type_passkey_work_fn)(pairing_timeout_work_fn)(blink_timer_fn)] (g_pair) {};
+  \node[group=mainline, fill=mainfill,
+        fit=(button_changed)(button_init)(pair_hold_work_fn)] (g_button) {};
+  \node[group=medline, fill=medfill,
+        fit=(send_state)(add_key)] (g_media) {};
+  \node[group=usbline, fill=usbfill,
+        fit=(usb_kbd_init)(media_get_report)] (g_usb) {};
+\end{scope}
+
+\node[title] at (g_start.north west)  {main.c \textperiodcentered{} Start-up};
+\node[title] at (g_scan.north west)   {main.c \textperiodcentered{} Scanning};
+\node[title] at (g_conn.north west)   {main.c \textperiodcentered{} Connection};
+\node[title] at (g_hid.north west)    {main.c \textperiodcentered{} HID over Bluetooth};
+\node[title] at (g_pair.north west)   {main.c \textperiodcentered{} Pairing};
+\node[title] at (g_button.north west) {main.c \textperiodcentered{} Button};
+\node[title] at (g_media.north west)  {media\_keys.c};
+\node[title] at (g_usb.north west)    {usb\_kbd.c};
+
+% ---- Callbacks: the SDK or hardware calls our function ------------------
+\draw[cb] (x_boot) -- (main);
+\draw[cb] (x_scan.east) -- (scan_filter_match.west);
+\draw[cb] (x_scan.east) -- (scan_filter_no_match.west);
+\draw[cb] (x_conn.east) -- (connected.west);
+\draw[cb] (x_conn.east) -- (disconnected.west);
+\draw[cb] (x_conn.east) -- (security_changed.west);
+\draw[cb] (x_report.east) -- (report_received.west);
+\draw[cb] (x_hogp.east) -- (hogp_ready.west);
+\draw[cb] (x_hogp.east) -- (hogp_prep_error.west);
+\draw[cb] (x_disc.east) -- (discovery_completed.west);
+\draw[cb] (x_disc.east) -- (discovery_not_found.west);
+\draw[cb] (x_disc.east) -- (discovery_error.west);
+\draw[cb] (x_pair.east) -- (pairing_accept.west);
+\draw[cb] (x_pair.east) -- (passkey_display.west);
+\draw[cb] (x_pair.east) -- (pairing_complete.west);
+\draw[cb] (x_pair.east) -- (pairing_failed.west);
+\draw[cb] (x_pair.east) -- (pairing_cancel.west);
+\draw[cb] (x_button.east) -- (button_changed.west);
+\draw[cb] (x_pc_req.west) -- (kbd_iface_ready.east);
+\draw[cb] (x_pc_req.west) -- (kbd_set_protocol.east);
+\draw[cb] (x_pc_req.west) -- (kbd_set_idle.east);
+\draw[cb] (x_pc_req.west) -- (kbd_get_idle.east);
+\draw[cb] (x_pc_req.west) -- (kbd_get_report.east);
+\draw[cb] (x_pc_req.west) -- (kbd_output_report.east);
+\draw[cb] (x_pc_req.west) -- (kbd_set_report.east);
+\draw[cb] (x_pc_req.west) -- (media_iface_ready.east);
+\draw[cb] (x_pc_req.west) -- (media_get_report.east);
+
+% ---- Direct calls -------------------------------------------------------
+% main fans out along a vertical lane between the files.
+\draw[call] (main.east) -- (usb_kbd_init.west);
+\draw[call] (\BUS, 0) |- (scan_init.east);
+\draw[call] (\BUS, -2.6) |- (scan_start.east);
+\draw[call] (\BUS, -3.7) -- (\BUS, -29.8) -| (button_init.south);
+\fill[ink] (\BUS, 0) circle (2pt) (\BUS, -2.6) circle (2pt) (\BUS, -3.7) circle (2pt);
+
+\draw[call] (scan_filter_match.east) -- (try_connect.west);
+\draw[call] (scan_filter_no_match.east) -- (try_connect.west);
+\draw[call] (try_connect.east) -- node[lbl, above=1pt, pos=0.5, fill=none] {if it fails} (scan_start.west);
+
+\draw[call] (connected.east) -- node[lbl, above=1pt, sloped, pos=0.5, fill=none] {if it fails} ($(scan_start.south west)+(0.5,0)$);
+\draw[call] (disconnected.east) -- ($(scan_start.south)+(-0.3,0)$);
+\draw[call] (disconnected.east) -- (release_all_keys.north west);
+\draw[call] (disconnected.east) -- (\RST, -7.2) |- (media_keys_reset.west);
+
+% Ordinary keys go straight to usb_kbd.c ...
+\draw[call] (release_all_keys.east) -- (forward_keys.west);
+\draw[call] (report_received.east) -- (forward_keys.west);
+\draw[call] (forward_keys.east) -- (usb_kbd_send.west);
+
+% ... every other report goes to media_keys.c.
+\draw[call] ($(report_received.east)+(0,-0.25)$) -- (\REP, -12.05) |- (media_keys_report.west);
+\draw[call] (media_keys_report) -- (send_state);
+\draw[call] (media_keys_reset.east) -- ++(0.35,0) |- ($(send_state.east)+(0,-0.2)$);
+\draw[call] ($(send_state.east)+(0,0.14)$) -- ($(usb_kbd_send_media.west)+(0,0.14)$);
+
+% The keyboard's report map says where its media keys are.
+\draw[call] (report_map_piece.east) -- node[lbl, above=1pt, fill=none] {last piece} (report_map_done.west);
+\draw[call] (report_map_done.south) |- (media_keys_learn.west);
+\draw[call] (media_keys_learn) -- (fill_of);
+\draw[call] (media_keys_learn.east) -- ++(0.35,0) |- (add_key.east);
+
+% The passkey is typed on the PC through the same path as ordinary keys.
+\draw[call] (type_passkey_work_fn.east) -- (\ALT, -21.4) -- (\ALT, -11.55)
+            -- ($(usb_kbd_send.west)+(0,-0.3)$);
+
+\draw[call] (pairing_complete.east) -- (pairing_window_close.west);
+\draw[call] (pairing_timeout_work_fn.west) -- (pairing_window_close.east);
+\draw[call] (pair_hold_work_fn.north) -- (pairing_window_open.south);
+
+\draw[call] (usb_kbd_send.east) -- ++(0.35,0) |- ($(queue_report.east)+(0,0.12)$);
+\draw[call] (usb_kbd_send_media) -- (queue_report);
+\draw[call] (tx_thread_fn) -- (report_has_keys);
+\draw[call] (kbd_output_report) -- (kbd_set_report);
+\draw[call] (tx_thread_fn.east) -- (x_pc_in.west);
+
+% ---- Deferred: handed to another thread ---------------------------------
+\draw[defer] (hogp_ready.east) -- node[dlbl] {work queue} (hid_ready_work_fn.west);
+\draw[defer] (hid_ready_work_fn.south) -- node[dlbl, right=1pt, fill=none] {100 ms later} (report_map_work_fn.north);
+\draw[defer] (button_changed.east) -- node[dlbl] {held 3 s} (pair_hold_work_fn.west);
+\draw[defer] (passkey_display.east) -- node[dlbl] {work queue} (type_passkey_work_fn.west);
+\draw[defer] (pairing_complete.east) -- node[dlbl] {no passkey} (reject_work_fn.west);
+\draw[defer] (pairing_window_open.east) -- node[dlbl, pos=0.45] {after 60 s} (pairing_timeout_work_fn.south west);
+\draw[defer] (pairing_window_open.east) -- node[dlbl, pos=0.55, below=1pt, fill=none] {every 250 ms} (blink_timer_fn.west);
+\draw[defer] (queue_report) -- node[dlbl, fill=usbfill] {message queue} (tx_thread_fn);
+
+% ---- Registration: one function hands another to the SDK ----------------
+\draw[cb, densely dotted] (hid_ready_work_fn.north west)
+     -- node[lbl, pos=0.45] {subscribes} (report_received.south east);
+\draw[cb, densely dotted] (report_map_work_fn.south)
+     -- node[lbl, right=1pt, fill=none] {asks for the map} (report_map_piece.north);
+\draw[cb, densely dotted] (button_init.north)
+     -- node[lbl] {registers} (button_changed.south);
+\draw[cb, densely dotted] (main.north east)
+     -- node[lbl, pos=0.5, above=1pt, sloped, fill=none] {counts bonds with} (count_bond.west);
+
+% ---- Legend -------------------------------------------------------------
+\begin{scope}[shift={(24.6, -23.6)}]
+  \node[font=\sffamily\small\bfseries, text=ink, anchor=west] at (0, 0.9) {Legend};
+  \draw[call]  (0, 0)    -- (1.6, 0);
+  \node[font=\sffamily\footnotesize, text=ink, anchor=west] at (1.9, 0)
+       {calls directly};
+  \draw[defer] (0, -0.7) -- (1.6, -0.7);
+  \node[font=\sffamily\footnotesize, text=ink, anchor=west] at (1.9, -0.7)
+       {hands over to another thread, runs later};
+  \draw[cb]    (0, -1.4) -- (1.6, -1.4);
+  \node[font=\sffamily\footnotesize, text=ink, anchor=west] at (1.9, -1.4)
+       {called by the SDK, the kernel or hardware};
+  \draw[cb, densely dotted] (0, -2.1) -- (1.6, -2.1);
+  \node[font=\sffamily\footnotesize, text=ink, anchor=west] at (1.9, -2.1)
+       {registers the function as a callback};
+\end{scope}
+
+\end{tikzpicture}
+\end{document}

@@ -6,21 +6,41 @@
 #include <zephyr/settings/settings.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/bluetooth/hci.h>
 #include <bluetooth/scan.h>
 #include <bluetooth/gatt_dm.h>
 #include <bluetooth/services/hogp.h>
 
+#include "media_keys.h"
 #include "usb_kbd.h"
 
 LOG_MODULE_REGISTER(km_dongle, LOG_LEVEL_INF);
 
-static const struct gpio_dt_spec led = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
+/* Green LD1: lit while a keyboard is connected. */
+static const struct gpio_dt_spec led_link = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
+/* Blue LD2: blinks while a new keyboard may be paired. */
+static const struct gpio_dt_spec led_pair = GPIO_DT_SPEC_GET(DT_ALIAS(led3), gpios);
 static const struct gpio_dt_spec button = GPIO_DT_SPEC_GET(DT_ALIAS(sw0), gpios);
 
 /* The one keyboard we are connecting or connected to, or NULL. */
 static struct bt_conn *kbd_conn;
+
+/* True while a new keyboard may be paired. See "Pairing" below. */
+static bool pairing_window;
+
+/* True if the keyboard we connected to was already bonded with us. */
+static bool bonded_at_connect;
+
+/* True if the pairing in progress showed a passkey. */
+static bool passkey_shown;
+
+/* True once the keyboard has proven it is ours: a bonded keyboard that
+ * encrypted the link with the stored key, or a new one that just paired with
+ * a passkey. Only then do its keys reach the PC.
+ */
+static bool link_trusted;
 
 /* ---- Scanning --------------------------------------------------------- */
 
@@ -33,7 +53,7 @@ static void scan_start(void)
 		return;
 	}
 
-	LOG_INF("Scanning for a HID keyboard");
+	LOG_INF("Scanning");
 }
 
 static void try_connect(struct bt_scan_device_info *info)
@@ -56,27 +76,36 @@ static void try_connect(struct bt_scan_device_info *info)
 	}
 }
 
-/* An advertiser that lists the HID service: a keyboard in pairing mode. */
+/* An advertiser that lists the HID service. */
 static void scan_filter_match(struct bt_scan_device_info *info,
 			      struct bt_scan_filter_match *match,
 			      bool connectable)
 {
-	char addr[BT_ADDR_LE_STR_LEN];
+	const bt_addr_le_t *addr = info->recv_info->addr;
+	bool bonded = bt_le_bond_exists(BT_ID_DEFAULT, addr);
+	char text[BT_ADDR_LE_STR_LEN];
 
-	bt_addr_le_to_str(info->recv_info->addr, addr, sizeof(addr));
-	LOG_INF("HID device found: %s", addr);
-
-	if (connectable) {
-		try_connect(info);
+	if (!connectable) {
+		return;
 	}
+
+	/* Strangers are only welcome while the pairing window is open. */
+	if (!bonded && !pairing_window) {
+		return;
+	}
+
+	bt_addr_le_to_str(addr, text, sizeof(text));
+	LOG_INF("%s keyboard found: %s", bonded ? "Bonded" : "New", text);
+	try_connect(info);
 }
 
 /* A bonded keyboard calling us by address: it wants to reconnect. */
 static void scan_filter_no_match(struct bt_scan_device_info *info,
 				 bool connectable)
 {
-	if (info->recv_info->adv_type == BT_GAP_ADV_TYPE_ADV_DIRECT_IND) {
-		LOG_INF("Bonded device is calling us");
+	if (info->recv_info->adv_type == BT_GAP_ADV_TYPE_ADV_DIRECT_IND &&
+	    bt_le_bond_exists(BT_ID_DEFAULT, info->recv_info->addr)) {
+		LOG_INF("Bonded keyboard is calling us");
 		try_connect(info);
 	}
 }
@@ -110,8 +139,8 @@ static struct bt_hogp hogp;
 
 /* The HHKB sends its keys as report 1, already in the 8-byte layout of a USB
  * boot keyboard (modifiers, reserved, six key codes), so it can go to the PC
- * unchanged. Reports 2 to 5 are one byte each and are not forwarded yet.
- * These numbers were observed on an HHKB Professional Hybrid Type-S.
+ * unchanged. This number was observed on an HHKB Professional Hybrid Type-S.
+ * Its other reports carry the media keys; see media_keys.c.
  */
 #define KBD_REPORT_ID 1
 
@@ -137,32 +166,118 @@ static void release_all_keys(void)
 	forward_keys(none);
 }
 
-/* Called for every report the keyboard sends, i.e. on each key change. */
+/* Called for every report the keyboard sends, i.e. on each key change.
+ * Deliberately not logged: the serial console would become a keylogger.
+ */
 static uint8_t report_received(struct bt_hogp *hogp_ctx,
 			       struct bt_hogp_rep_info *rep,
 			       uint8_t err, const uint8_t *data)
 {
-	char text[3 * 16 + 1] = "";
-	size_t size;
-
 	if (!data) {
 		return BT_GATT_ITER_STOP;
 	}
 
-	size = MIN(bt_hogp_rep_size(rep), 16);
-	for (size_t i = 0; i < size; i++) {
-		snprintk(&text[3 * i], 4, " %02x", data[i]);
+	if (!link_trusted) {
+		return BT_GATT_ITER_CONTINUE;
 	}
-
-	LOG_INF("Report id %u:%s", bt_hogp_rep_id(rep), text);
 
 	if (bt_hogp_rep_id(rep) == KBD_REPORT_ID &&
 	    bt_hogp_rep_size(rep) == USB_KBD_REPORT_SIZE) {
 		forward_keys(data);
+	} else {
+		media_keys_report(bt_hogp_rep_id(rep), data,
+				  bt_hogp_rep_size(rep));
 	}
 
 	return BT_GATT_ITER_CONTINUE;
 }
+
+/* The keyboard's report map: its own description of every report it sends.
+ * It is longer than one Bluetooth packet, so it arrives in pieces.
+ */
+static uint8_t report_map[512];
+static size_t report_map_len;
+
+static void report_map_done(void)
+{
+	int found = media_keys_learn(report_map, report_map_len);
+
+	if (found > 0) {
+		LOG_INF("Media keys: %d found in the report map", found);
+	} else {
+		LOG_WRN("Media keys: none found in the report map");
+		LOG_HEXDUMP_WRN(report_map, report_map_len, "Report map");
+	}
+}
+
+static void report_map_piece(struct bt_hogp *hogp_ctx, uint8_t err,
+			     const uint8_t *data, size_t size, size_t offset)
+{
+	struct bt_conn *conn = bt_hogp_conn(hogp_ctx);
+	size_t full;
+
+	/* The keyboard left while we were reading. */
+	if (!conn) {
+		return;
+	}
+
+	/* A piece smaller than a full packet is the last one. */
+	full = bt_gatt_get_mtu(conn) - 1;
+
+	if (err || !data) {
+		size = 0;
+	}
+
+	size = MIN(size, sizeof(report_map) - report_map_len);
+	if (size > 0) {
+		memcpy(&report_map[report_map_len], data, size);
+		report_map_len += size;
+	}
+
+	if (size == full &&
+	    bt_hogp_map_read(hogp_ctx, report_map_piece, report_map_len,
+			     K_NO_WAIT) == 0) {
+		return;
+	}
+
+	report_map_done();
+}
+
+/* The stack can only have a few requests to the keyboard under way at once
+ * (CONFIG_BT_ATT_TX_COUNT), and the subscriptions in hid_ready_work_fn() use
+ * them all. So the report map is asked for a moment later, and asked again
+ * if there is still no room.
+ */
+#define REPORT_MAP_RETRY K_MSEC(100)
+#define REPORT_MAP_TRIES 30
+
+static int report_map_tries;
+
+static void report_map_work_fn(struct k_work *work)
+{
+	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+	int err;
+
+	if (!bt_hogp_ready_check(&hogp)) {
+		return;
+	}
+
+	report_map_len = 0;
+	err = bt_hogp_map_read(&hogp, report_map_piece, 0, K_NO_WAIT);
+	if (err == 0) {
+		return;
+	}
+
+	if ((err == -ENOMEM || err == -EBUSY || err == -EAGAIN) &&
+	    ++report_map_tries < REPORT_MAP_TRIES) {
+		k_work_schedule(dwork, REPORT_MAP_RETRY);
+		return;
+	}
+
+	LOG_ERR("Could not read the report map (%d)", err);
+}
+
+static K_WORK_DELAYABLE_DEFINE(report_map_work, report_map_work_fn);
 
 /* Ask the keyboard to send us every input report it has. */
 static void hid_ready_work_fn(struct k_work *work)
@@ -187,8 +302,9 @@ static void hid_ready_work_fn(struct k_work *work)
 		}
 	}
 
-	LOG_INF("Boot keyboard report: %s",
-		hogp.rep_boot.kbd_inp ? "offered" : "not offered");
+	/* Then find out which of those reports carry media keys. */
+	report_map_tries = 0;
+	k_work_schedule(&report_map_work, REPORT_MAP_RETRY);
 }
 
 static K_WORK_DEFINE(hid_ready_work, hid_ready_work_fn);
@@ -257,15 +373,18 @@ static void connected(struct bt_conn *conn, uint8_t conn_err)
 		return;
 	}
 
-	LOG_INF("Connected");
-	gpio_pin_set_dt(&led, 1);
+	bonded_at_connect = bt_le_bond_exists(BT_ID_DEFAULT, bt_conn_get_dst(conn));
+	passkey_shown = false;
+	link_trusted = false;
+
+	LOG_INF("Connected to a %s keyboard", bonded_at_connect ? "bonded" : "new");
+	gpio_pin_set_dt(&led_link, 1);
 
 	/* Ask for an encrypted link. This starts pairing, or reuses the bond. */
 	err = bt_conn_set_security(conn, BT_SECURITY_L2);
-	if (err == -ENOMEM) {
-		LOG_ERR("Already bonded to another keyboard. Hold SW1 for 3 s to forget it.");
-	} else if (err) {
+	if (err) {
 		LOG_ERR("Security request failed (%d)", err);
+		bt_conn_disconnect(conn, BT_HCI_ERR_AUTH_FAIL);
 	}
 }
 
@@ -276,10 +395,13 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
 	}
 
 	LOG_INF("Disconnected (reason 0x%02x)", reason);
-	gpio_pin_set_dt(&led, 0);
+	gpio_pin_set_dt(&led_link, 0);
+	link_trusted = false;
 	release_all_keys();
+	media_keys_reset();
 
 	k_work_cancel(&hid_ready_work);
+	k_work_cancel_delayable(&report_map_work);
 	if (bt_hogp_assign_check(&hogp)) {
 		bt_hogp_release(&hogp);
 	}
@@ -296,10 +418,26 @@ static void security_changed(struct bt_conn *conn, bt_security_t level,
 
 	if (sec_err) {
 		LOG_ERR("Security failed (level %u, err %d)", level, sec_err);
+
+		/* A link that already proved itself stays up: this was only a
+		 * refused attempt to pair again on top of it.
+		 */
+		if (!link_trusted) {
+			bt_conn_disconnect(conn, BT_HCI_ERR_AUTH_FAIL);
+		}
 		return;
 	}
 
 	LOG_INF("Link encrypted (level %u)", level);
+
+	/* Outside the pairing window pairing_accept() refuses every pairing,
+	 * so the link can only have been encrypted with the stored key, which
+	 * proves this is our keyboard. A new keyboard is trusted later, when
+	 * pairing completes with a passkey.
+	 */
+	if (bonded_at_connect && !pairing_window) {
+		link_trusted = true;
+	}
 
 	/* This callback can fire again later; discover only once. */
 	if (bt_hogp_assign_check(&hogp)) {
@@ -321,9 +459,127 @@ BT_CONN_CB_DEFINE(conn_callbacks) = {
 
 /* ---- Pairing ---------------------------------------------------------- */
 
+/* A new keyboard is accepted only during the pairing window, which opens when
+ * SW1 is held and closes after a minute or once a keyboard has paired. The
+ * rest of the time the dongle talks to its bonded keyboard and nothing else.
+ */
+#define PAIRING_WINDOW K_SECONDS(60)
+
+static void blink_timer_fn(struct k_timer *timer)
+{
+	gpio_pin_toggle_dt(&led_pair);
+}
+
+static K_TIMER_DEFINE(blink_timer, blink_timer_fn, NULL);
+
+static void pairing_window_close(void)
+{
+	pairing_window = false;
+	k_timer_stop(&blink_timer);
+	gpio_pin_set_dt(&led_pair, 0);
+}
+
+static void pairing_timeout_work_fn(struct k_work *work)
+{
+	if (!pairing_window) {
+		return;
+	}
+
+	LOG_INF("Pairing window closed, no keyboard was paired");
+	pairing_window_close();
+
+	/* Drop a keyboard that connected but never finished pairing. */
+	if (kbd_conn && !link_trusted) {
+		bt_conn_disconnect(kbd_conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+	}
+}
+
+static K_WORK_DELAYABLE_DEFINE(pairing_timeout_work, pairing_timeout_work_fn);
+
+/* Forget the current keyboard and accept a new one for a minute. */
+static void pairing_window_open(void)
+{
+	int err = bt_unpair(BT_ID_DEFAULT, BT_ADDR_LE_ANY);
+
+	if (err) {
+		LOG_ERR("Could not erase the bond (%d)", err);
+		return;
+	}
+
+	if (kbd_conn) {
+		bt_conn_disconnect(kbd_conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+	}
+
+	pairing_window = true;
+	k_timer_start(&blink_timer, K_NO_WAIT, K_MSEC(250));
+	k_work_reschedule(&pairing_timeout_work, PAIRING_WINDOW);
+
+	LOG_WRN("Old keyboard forgotten. Pairing window open for 60 s");
+}
+
+/* The dongle has no display, so it shows the passkey by typing it on the PC
+ * through its own USB keyboard interface. Click into any text field first.
+ */
+static unsigned int passkey_to_type;
+
+static void type_passkey_work_fn(struct k_work *work)
+{
+	static const uint8_t release[USB_KBD_REPORT_SIZE];
+	char digits[7];
+
+	snprintk(digits, sizeof(digits), "%06u", passkey_to_type);
+
+	for (size_t i = 0; i < 6; i++) {
+		uint8_t press[USB_KBD_REPORT_SIZE] = { 0 };
+
+		/* USB key codes: "1" to "9" are 0x1e to 0x26, "0" is 0x27. */
+		press[2] = (digits[i] == '0') ? 0x27 : 0x1e + (digits[i] - '1');
+
+		usb_kbd_send(press);
+		usb_kbd_send(release);
+	}
+}
+
+static K_WORK_DEFINE(type_passkey_work, type_passkey_work_fn);
+
+/* What the other side says it has, in its answer to our pairing request. */
+#define IO_KEYBOARD_ONLY    0x02
+#define IO_KEYBOARD_DISPLAY 0x04
+#define AUTH_REQ_BONDING    0x01
+
+/* Asked before any pairing proceeds. Pairing is refused outside the window,
+ * and inside it for a device that has no keys to type a passkey on or that
+ * would not remember us.
+ */
+static enum bt_security_err pairing_accept(struct bt_conn *conn,
+					   const struct bt_conn_pairing_feat *const feat)
+{
+	if (!pairing_window) {
+		LOG_WRN("Pairing refused: the pairing window is closed");
+		return BT_SECURITY_ERR_PAIR_NOT_ALLOWED;
+	}
+
+	if (feat->io_capability != IO_KEYBOARD_ONLY &&
+	    feat->io_capability != IO_KEYBOARD_DISPLAY) {
+		LOG_WRN("Pairing refused: the device cannot take a passkey");
+		return BT_SECURITY_ERR_PAIR_NOT_ALLOWED;
+	}
+
+	if (!(feat->auth_req & AUTH_REQ_BONDING)) {
+		LOG_WRN("Pairing refused: the device would not store the bond");
+		return BT_SECURITY_ERR_PAIR_NOT_ALLOWED;
+	}
+
+	return BT_SECURITY_ERR_SUCCESS;
+}
+
 static void passkey_display(struct bt_conn *conn, unsigned int passkey)
 {
-	LOG_INF("Type %06u on the keyboard, then Enter", passkey);
+	passkey_shown = true;
+	passkey_to_type = passkey;
+	k_work_submit(&type_passkey_work);
+
+	LOG_INF("Passkey %06u: type it on the new keyboard, then Enter", passkey);
 }
 
 static void pairing_cancel(struct bt_conn *conn)
@@ -331,18 +587,45 @@ static void pairing_cancel(struct bt_conn *conn)
 	LOG_WRN("Pairing cancelled");
 }
 
+/* A device that paired without a passkey could be anyone nearby. */
+static void reject_work_fn(struct k_work *work)
+{
+	bt_unpair(BT_ID_DEFAULT, BT_ADDR_LE_ANY);
+
+	if (kbd_conn) {
+		bt_conn_disconnect(kbd_conn, BT_HCI_ERR_AUTH_FAIL);
+	}
+}
+
+static K_WORK_DEFINE(reject_work, reject_work_fn);
+
 static void pairing_complete(struct bt_conn *conn, bool bonded)
 {
-	LOG_INF("Pairing complete, bonded: %d", bonded);
+	if (!passkey_shown || !bonded) {
+		LOG_WRN("Refusing a device that paired without a passkey");
+		k_work_submit(&reject_work);
+		return;
+	}
+
+	LOG_INF("Keyboard paired");
+	link_trusted = true;
+
+	k_work_cancel_delayable(&pairing_timeout_work);
+	pairing_window_close();
 }
 
 static void pairing_failed(struct bt_conn *conn, enum bt_security_err reason)
 {
 	LOG_ERR("Pairing failed (reason %d)", reason);
+
+	if (!link_trusted) {
+		bt_conn_disconnect(conn, BT_HCI_ERR_AUTH_FAIL);
+	}
 }
 
 /* Offering only passkey_display tells the keyboard "I have a display". */
 static struct bt_conn_auth_cb auth_callbacks = {
+	.pairing_accept = pairing_accept,
 	.passkey_display = passkey_display,
 	.cancel = pairing_cancel,
 };
@@ -354,65 +637,27 @@ static struct bt_conn_auth_info_cb auth_info_callbacks = {
 
 /* ---- Button ----------------------------------------------------------- */
 
-/* SW1 held for three seconds erases the stored bond, so the keyboard can be
- * paired again. A short press types the letter "a" over USB, as a test.
- */
-#define FORGET_HOLD K_SECONDS(3)
+/* Holding SW1 for three seconds opens the pairing window. */
+#define PAIR_HOLD K_SECONDS(3)
 
-static void forget_work_fn(struct k_work *work)
+static void pair_hold_work_fn(struct k_work *work)
 {
-	int err = bt_unpair(BT_ID_DEFAULT, BT_ADDR_LE_ANY);
-
-	if (err) {
-		LOG_ERR("Could not erase the bond (%d)", err);
-		return;
-	}
-
-	LOG_WRN("Bond erased");
-
-	/* Drop a keyboard we could not pair with, so it reconnects and pairs. */
-	if (kbd_conn) {
-		bt_conn_disconnect(kbd_conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
-	}
+	pairing_window_open();
 }
 
-static void test_key_work_fn(struct k_work *work)
-{
-	/* Key code 0x04 is "a". Byte 2 is the first of the six key slots. */
-	static const uint8_t press[USB_KBD_REPORT_SIZE] = { [2] = 0x04 };
-	static const uint8_t release[USB_KBD_REPORT_SIZE];
-
-	LOG_INF("Typing a test key");
-	usb_kbd_send(press);
-	usb_kbd_send(release);
-}
-
-static K_WORK_DELAYABLE_DEFINE(forget_work, forget_work_fn);
-static K_WORK_DEFINE(test_key_work, test_key_work_fn);
+static K_WORK_DELAYABLE_DEFINE(pair_hold_work, pair_hold_work_fn);
 static struct gpio_callback button_cb;
 
-/* Runs in interrupt context, where Bluetooth and USB calls are not allowed,
- * so it only hands jobs to a worker thread.
+/* Runs in interrupt context, where Bluetooth calls are not allowed, so it
+ * only starts or stops a countdown that a worker thread acts on.
  */
 static void button_changed(const struct device *port, struct gpio_callback *cb,
 			   uint32_t pins)
 {
-	static int64_t last_edge;
-	int64_t now = k_uptime_get();
-
-	/* A mechanical switch bounces for a few milliseconds; ignore that. */
-	if (now - last_edge < 30) {
-		return;
-	}
-	last_edge = now;
-
 	if (gpio_pin_get_dt(&button) > 0) {
-		/* Pressed: start the three-second countdown. */
-		k_work_schedule(&forget_work, FORGET_HOLD);
-	} else if (k_work_delayable_is_pending(&forget_work)) {
-		/* Released early: it was a short press. */
-		k_work_cancel_delayable(&forget_work);
-		k_work_submit(&test_key_work);
+		k_work_schedule(&pair_hold_work, PAIR_HOLD);
+	} else {
+		k_work_cancel_delayable(&pair_hold_work);
 	}
 }
 
@@ -437,16 +682,25 @@ static int button_init(void)
 
 /* ---- Start-up --------------------------------------------------------- */
 
+static void count_bond(const struct bt_bond_info *info, void *user_data)
+{
+	int *count = user_data;
+
+	(*count)++;
+}
+
 int main(void)
 {
+	int bonds = 0;
 	int err;
 
-	if (!gpio_is_ready_dt(&led)) {
-		LOG_ERR("LED is not ready");
+	if (!gpio_is_ready_dt(&led_link) || !gpio_is_ready_dt(&led_pair)) {
+		LOG_ERR("LEDs are not ready");
 		return 0;
 	}
 
-	gpio_pin_configure_dt(&led, GPIO_OUTPUT_INACTIVE);
+	gpio_pin_configure_dt(&led_link, GPIO_OUTPUT_INACTIVE);
+	gpio_pin_configure_dt(&led_pair, GPIO_OUTPUT_INACTIVE);
 
 	/* USB first: the log console travels over it. */
 	err = usb_kbd_init();
@@ -468,6 +722,11 @@ int main(void)
 
 	/* Loads our identity and any stored bond from flash. */
 	settings_load();
+
+	bt_foreach_bond(BT_ID_DEFAULT, count_bond, &bonds);
+	if (bonds == 0) {
+		LOG_INF("No keyboard paired. Hold SW1 for 3 s to pair one.");
+	}
 
 	err = button_init();
 	if (err) {
