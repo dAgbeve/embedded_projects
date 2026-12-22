@@ -1,0 +1,450 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\DisableLigatures{encoding = T1, family = tt*} % keep -- literal in code
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{codebg}{gray}{0.95}
+\definecolor{codeframe}{gray}{0.75}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  columns=fullflexible,
+  keepspaces=true,
+  breaklines=true,
+  breakatwhitespace=true,
+  showstringspaces=false,
+  upquote=true,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeframe},
+  framesep=4pt,
+  xleftmargin=6pt,
+  xrightmargin=6pt,
+  aboveskip=0.8em,
+  belowskip=0.8em,
+}
+
+% Inline code that tolerates underscores, tildes and dollar signs.
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+
+\title{nRF52840 Dongle Setup Guide\\[0.3em]
+  \large Bringing up the board for the open Bolt-style receiver}
+\author{}
+\date{22 December 2026}
+
+\begin{document}
+\maketitle
+
+\noindent
+This guide takes a factory-fresh nRF52840 Dongle (PCA10059) from ``plugged
+in'' to ``running firmware we built ourselves'', and explains what each step
+does underneath. It targets Linux and nRF Connect SDK v3.4.3 (Zephyr 4.4.2).
+Section~\ref{sec:status} records which steps have been run on real hardware so
+far.
+
+\tableofcontents
+
+% ---------------------------------------------------------------------------
+\section{Overview}
+
+The dongle has no on-board debug probe. Everything goes over its USB
+connector, through a bootloader that Nordic programs at the factory. The
+bring-up therefore has four parts:
+
+\begin{enumerate}
+  \item Confirm the dongle is alive and find its serial port
+        (Section~\ref{sec:identify}).
+  \item Install the host tools: a serial-port permission, Python packages, the
+        ARM compiler and the bootloader client (Section~\ref{sec:host}).
+  \item Build the \code{blinky} sample and flash it over USB
+        (Sections~\ref{sec:build} and~\ref{sec:flash}).
+  \item Prove the USB console works, because it is the only debug channel
+        without an external probe (Section~\ref{sec:console}).
+\end{enumerate}
+
+\subsection{Repository layout}
+
+All commands assume the repository root as the starting directory.
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Path & Contents \\
+\midrule
+\code{bin/}, \code{lib/}, \code{pyvenv.cfg} & Python virtual environment holding \code{west} \\
+\code{km_dongle/ncs/}   & nRF Connect SDK workspace (about 6\,GB, not tracked) \\
+\code{km_dongle/build-*/} & Build output (not tracked) \\
+\code{km_dongle/doc/}   & This guide \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ---------------------------------------------------------------------------
+\section{Identifying the dongle}
+\label{sec:identify}
+
+Plug the dongle in. On a fresh board the red LED fades in and out, which is
+the bootloader's signal that it is waiting for firmware. If the LED does
+something else, press the RESET button: it faces sideways, on the end away
+from the USB connector, and is pushed towards the connector.
+
+Three read-only commands then ask three layers of the system what it sees.
+
+\subsection{The USB bus}
+
+\begin{lstlisting}
+lsusb | grep 1915
+\end{lstlisting}
+
+\begin{lstlisting}
+Bus 005 Device 013: ID 1915:521f Nordic Semiconductor ASA Open DFU Bootloader
+\end{lstlisting}
+
+When a device is plugged in, the host asks it for its \emph{device
+descriptor}, a small fixed structure every USB device must return. Two of its
+fields are the vendor ID (\code{1915}, assigned to Nordic) and the product ID
+(\code{521f}, chosen by Nordic for this bootloader). \code{lsusb} prints both
+and looks the names up in a local database.
+
+\subsection{The serial port}
+
+\begin{lstlisting}
+ls -l /dev/serial/by-id/
+\end{lstlisting}
+
+\begin{lstlisting}
+usb-Nordic_Semiconductor_Open_DFU_Bootloader_<serial>-if00 -> ../../ttyACM0
+\end{lstlisting}
+
+The name comes from the device itself. The descriptor points at string
+descriptors for manufacturer, product and serial number, and \code{udev}
+builds this symlink from them. The link target is the port to use for
+flashing; it is \code{/dev/ttyACM0} throughout this guide.
+
+\subsection{Why it is a serial port}
+
+\begin{lstlisting}
+lsusb -v -d 1915:521f | grep bInterfaceClass
+\end{lstlisting}
+
+\begin{lstlisting}
+bInterfaceClass   2 Communications
+bInterfaceClass  10 CDC Data
+\end{lstlisting}
+
+The bootloader declares itself as a USB CDC ACM device, the standard
+``virtual serial port'' class. The kernel's \code{cdc_acm} driver matches on
+that class and creates the \code{ttyACM} node. This is why firmware is flashed
+through a serial port: the update protocol is just bytes written to it.
+
+% ---------------------------------------------------------------------------
+\section{Host setup}
+\label{sec:host}
+
+\subsection{Serial port permission}
+
+The port is owned by \code{root:dialout} with mode \code{0660}, so the user
+must be in the \code{dialout} group.
+
+\begin{lstlisting}
+sudo gpasswd -a $USER dialout
+\end{lstlisting}
+
+Group membership is read at login. Log out and back in, or run
+\code{newgrp dialout} in the shell used for flashing. Check with \code{id -nG}.
+
+\subsection{Git ignore rules}
+
+Creating a Python virtual environment at the repository root writes a
+\code{.gitignore} containing a single \code{*}, which hides every new file
+from Git. Restore the tracked file and ignore only the generated directories:
+
+\begin{lstlisting}
+git restore .gitignore
+printf '%s\n' /bin/ /include/ /lib/ /lib64 /share/ /data/ /pyvenv.cfg \
+    /km_dongle/ncs/ '/km_dongle/build-*/' >> .gitignore
+\end{lstlisting}
+
+\subsection{SDK workspace}
+
+Skip this if \code{km_dongle/ncs/} already exists. \code{west} is Zephyr's
+workspace tool: \code{init} clones the manifest repository, and \code{update}
+clones the fifty or so repositories that the manifest pins.
+
+\begin{lstlisting}
+python3 -m venv .
+source bin/activate
+pip install west
+west init -m https://github.com/nrfconnect/sdk-nrf --mr v3.4.3 km_dongle/ncs
+cd km_dongle/ncs
+west update
+\end{lstlisting}
+
+\subsection{Build tools}
+
+Run these from \code{km_dongle/ncs/} with the virtual environment active.
+
+\begin{lstlisting}
+pip install -r zephyr/scripts/requirements.txt \
+            -r nrf/scripts/requirements.txt \
+            -r bootloader/mcuboot/scripts/requirements.txt
+west zephyr-export
+west sdk install -t arm-zephyr-eabi
+nrfutil install nrf5sdk-tools
+\end{lstlisting}
+
+\begin{center}
+\begin{tabular}{@{}l>{\raggedright\arraybackslash}p{0.62\linewidth}@{}}
+\toprule
+Command & What it provides \\
+\midrule
+\code{pip install -r ...} & Python packages used by the build scripts
+  (Kconfig, devicetree, image signing). \\
+\code{west zephyr-export} & Registers Zephyr in \code{~/.cmake/packages} so
+  CMake can find it from any directory. \\
+\code{west sdk install} & The Zephyr SDK named in \code{zephyr/SDK_VERSION}
+  (1.0.1), installed to \code{~/zephyr-sdk-1.0.1}. The \code{-t} option limits
+  it to the ARM compiler; without it every architecture is downloaded. \\
+\code{nrfutil install} & The \code{nrf5sdk-tools} subcommand, which speaks the
+  factory bootloader's update protocol. A bare \code{nrfutil} has no
+  subcommands. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The host also needs \code{cmake}, \code{ninja}, \code{dtc} and \code{gperf}
+from the distribution's packages.
+
+% ---------------------------------------------------------------------------
+\section{Flash layout}
+\label{sec:layout}
+
+Because there is no debug probe, the nRF52840's 1\,MB of flash is shared
+between Nordic's code and ours. The layout below is taken from the board's
+devicetree, found in the SDK at:
+
+\begin{lstlisting}
+zephyr/boards/nordic/nrf52840dongle/
+\end{lstlisting}
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Address range & Contents \\
+\midrule
+\code{0x00000}--\code{0x01000} & Nordic MBR, factory-programmed \\
+\code{0x01000}--\code{0xE0000} & Application (the top 16\,KiB is reserved for settings storage) \\
+\code{0xE0000}--\code{0xFC000} & USB bootloader \\
+\code{0xFE000}--\code{0x100000} & Bootloader and MBR settings pages \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Two consequences follow.
+
+\begin{itemize}
+  \item The application must be linked to start at \code{0x1000}, not at
+        \code{0x0}. The board files do this automatically; an image linked at
+        \code{0x0} would never boot through this bootloader.
+  \item An update never writes to the bootloader's own region, so a bad
+        application cannot remove the way back in. Pressing RESET always
+        returns to the bootloader.
+\end{itemize}
+
+% ---------------------------------------------------------------------------
+\section{Building blinky}
+\label{sec:build}
+
+From \code{km_dongle/ncs/}:
+
+\begin{lstlisting}
+west build -b nrf52840dongle/nrf52840 -d ../build-blinky \
+    zephyr/samples/basic/blinky
+\end{lstlisting}
+
+The board name has two parts, board and SoC. The nRF Connect SDK builds
+through its multi-image wrapper (sysbuild), so the application's files are one
+directory deeper than upstream Zephyr's documentation shows:
+
+\begin{lstlisting}
+../build-blinky/blinky/zephyr/zephyr.hex
+../build-blinky/blinky/zephyr/.config
+\end{lstlisting}
+
+Confirm the link address from Section~\ref{sec:layout}:
+
+\begin{lstlisting}
+grep FLASH_LOAD_OFFSET ../build-blinky/blinky/zephyr/.config
+\end{lstlisting}
+
+\begin{lstlisting}
+CONFIG_FLASH_LOAD_OFFSET=0x1000
+\end{lstlisting}
+
+% ---------------------------------------------------------------------------
+\section{Packaging and flashing}
+\label{sec:flash}
+
+The bootloader does not accept a raw hex file. It takes a zip archive holding
+the binary and an \emph{init packet} with the hardware version, the required
+SoftDevice and a checksum, and it validates that packet before erasing
+anything.
+
+\begin{lstlisting}
+nrfutil nrf5sdk-tools pkg generate \
+    --hw-version 52 \
+    --sd-req=0x00 \
+    --application ../build-blinky/blinky/zephyr/zephyr.hex \
+    --application-version 1 \
+    ../blinky.zip
+\end{lstlisting}
+
+\code{--hw-version 52} names the nRF52 family. \code{--sd-req=0x00} says the
+image needs no Nordic SoftDevice, because Zephyr brings its own Bluetooth
+stack.
+
+With the red LED fading, send the package:
+
+\begin{lstlisting}
+nrfutil nrf5sdk-tools dfu usb-serial -pkg ../blinky.zip -p /dev/ttyACM0
+\end{lstlisting}
+
+Run it as the normal user, not with \code{sudo}. \code{nrfutil} installs
+its subcommands per user under \code{~/.nrfutil/}, so under \code{sudo} it
+looks in root's home and reports that \code{nrf5sdk-tools} is not found. If
+the port is not accessible, fix the group membership from
+Section~\ref{sec:host} instead.
+
+\paragraph{Result.} The red fade stops and the green LED (LD1, pin P0.06)
+blinks once per second. That single result shows that the compiler, the link
+address, the update path, the clock and the GPIO driver all work.
+
+To flash again, press RESET to re-enter the bootloader, then repeat the two
+commands with a new package.
+
+% ---------------------------------------------------------------------------
+\section{USB console}
+\label{sec:console}
+
+Once the application runs, the bootloader's USB device disappears and the
+application's own takes its place. This board enables a USB serial console by
+default, so even blinky shows up as a serial device. Check with:
+
+\begin{lstlisting}
+lsusb | grep -iE '1915|2fe3'
+ls -l /dev/serial/by-id/
+\end{lstlisting}
+
+\begin{lstlisting}
+Bus 005 Device 014: ID 2fe3:0004 NordicSemiconductor CDC ACM serial backend
+usb-Zephyr_Project_CDC_ACM_serial_backend_<serial>-if00 -> ../../ttyACM0
+\end{lstlisting}
+
+The vendor ID \code{2fe3} is the one Zephyr uses for its samples (the USB
+database lists it under Nordic). Both IDs and the strings are set by the
+\code{CONFIG_CDC_ACM_SERIAL_*} options in \code{.config}. The bus device
+number also went up by one, because the host saw a disconnect and a new
+device.
+
+The change of ID is the clearest way to tell which program is running on the
+chip: \code{1915:521f} is the bootloader, anything else is the application.
+
+To see output, build \code{zephyr/samples/hello_world} the same way, flash it,
+and open the port. The Zephyr Python requirements include a small terminal:
+
+\begin{lstlisting}
+python -m serial.tools.miniterm /dev/ttyACM0 115200
+\end{lstlisting}
+
+Exit with \code{Ctrl+]}. Text printed with \code{printk} appears here.
+
+% ---------------------------------------------------------------------------
+\section{Troubleshooting}
+
+\begin{center}
+\begin{tabular}{@{}>{\raggedright}p{0.36\linewidth}>{\raggedright\arraybackslash}p{0.56\linewidth}@{}}
+\toprule
+Symptom & Cause and fix \\
+\midrule
+Permission denied on \code{/dev/ttyACM0} &
+  Not in \code{dialout}, or the group was added without logging in again. \\
+\addlinespace
+\code{nrf5sdk-tools} not found, although \code{nrfutil list} shows it &
+  The command was run with \code{sudo}, which uses root's empty
+  \code{nrfutil} installation. Run it as the normal user. \\
+\addlinespace
+No \code{1915:521f} in \code{lsusb} &
+  An application is running. Press RESET to enter the bootloader. \\
+\addlinespace
+\code{nrfutil} reports an unknown subcommand &
+  \code{nrf5sdk-tools} is not installed; see Section~\ref{sec:host}. \\
+\addlinespace
+CMake cannot find Zephyr or a toolchain &
+  \code{west zephyr-export} or \code{west sdk install} was skipped, or the
+  virtual environment is not active. \\
+\addlinespace
+Flashing succeeds but nothing blinks &
+  Check that \code{CONFIG_FLASH_LOAD_OFFSET} is \code{0x1000} and that the
+  board name was \code{nrf52840dongle/nrf52840}, not the \code{bare} variant. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ---------------------------------------------------------------------------
+\section{Next steps}
+
+A receiver is two halves, and the SDK has a sample for each.
+
+\begin{itemize}
+  \item USB side: \code{zephyr/samples/subsys/usb/hid-keyboard} makes the
+        dongle appear to the host as a keyboard.
+  \item Radio side: \code{nrf/samples/bluetooth/central_hids} makes it connect
+        to a Bluetooth LE HID device and read its reports.
+\end{itemize}
+
+For reference, a genuine Logi Bolt receiver (\code{046d:c548}) exposes four
+HID interfaces, each with one interrupt IN endpoint of 64 bytes polled every
+1\,ms. The full layout is printed by \code{sudo lsusb -v -d 046d:c548}.
+
+\begin{center}
+\begin{tabular}{@{}clr@{}}
+\toprule
+Interface & Type & Report descriptor \\
+\midrule
+0 & HID, boot keyboard & 59 bytes \\
+1 & HID, boot mouse    & 158 bytes \\
+2 & HID, no boot protocol & 54 bytes \\
+3 & HID, no boot protocol & 429 bytes \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ---------------------------------------------------------------------------
+\section{Verification status}
+\label{sec:status}
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Step & Status on 22 December 2026 \\
+\midrule
+Dongle identified in bootloader mode & Done \\
+Compiler, Python packages, \code{nrf5sdk-tools} installed & Done \\
+Blinky built, load offset \code{0x1000} confirmed & Done \\
+Blinky packaged and flashed, green LED blinking & Done \\
+Application enumerates as \code{2fe3:0004} & Done \\
+USB console read from \code{hello_world} & Not yet run \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\end{document}

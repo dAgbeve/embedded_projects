@@ -50,3 +50,13 @@ modules.order
 Module.symvers
 Mkfile.old
 dkms.conf
+/bin/
+/include/
+/lib/
+/lib64
+/pyvenv.cfg
+/km_dongle/ncs/
+/km_dongle/build-*/
+*.zip
+/share/
+/data/
